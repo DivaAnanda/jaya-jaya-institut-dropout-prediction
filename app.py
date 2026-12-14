@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import joblib
@@ -189,19 +190,84 @@ def validate_and_prepare_dataframe(df: pd.DataFrame, raw_features: list[str]) ->
     return clean
 
 
+class _PortablePreprocessor:
+    """Version-independent StandardScaler + OneHotEncoder(drop='first') transformer."""
+
+    def __init__(self, weights: dict) -> None:
+        self._num_cols: list[str] = list(weights["numeric_features"])
+        self._cat_cols: list[str] = list(weights["categorical_features"])
+        self._mean = np.asarray(weights["scaler_mean"], dtype=float)
+        self._scale = np.asarray(weights["scaler_scale"], dtype=float)
+        self._ohe_cats: list[list] = [list(c) for c in weights["ohe_categories"]]
+        self._feature_names = np.asarray(weights["feature_names_out"], dtype=object)
+
+    def transform(self, df: pd.DataFrame) -> np.ndarray:
+        """Transform numeric and categorical columns into standardized feature matrix."""
+        x_num = (df[self._num_cols].to_numpy(dtype=float) - self._mean) / self._scale
+        cat_blocks = []
+        for col, cats in zip(self._cat_cols, self._ohe_cats):
+            vals = df[col].to_numpy()
+            dropped_cats = cats[1:]
+            block = np.column_stack([(vals == c).astype(float) for c in dropped_cats])
+            cat_blocks.append(block)
+        return np.hstack([x_num, *cat_blocks])
+
+    def get_feature_names_out(self) -> np.ndarray:
+        """Return output feature names matching ColumnTransformer."""
+        return self._feature_names
+
+
+class _PortableClassifier:
+    """Minimal linear classifier container exposing coef_ and intercept_."""
+
+    def __init__(self, weights: dict) -> None:
+        self.coef_ = np.asarray([weights["coef"]], dtype=float)
+        self.intercept_ = np.asarray([weights["intercept"]], dtype=float)
+
+
+class PortableLogisticModel:
+    """Cross-version fallback LogisticRegression pipeline backed by JSON weights."""
+
+    def __init__(self, weights: dict) -> None:
+        pre = _PortablePreprocessor(weights)
+        clf = _PortableClassifier(weights)
+        self.named_steps = {"pre": pre, "clf": clf}
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
+        """Compute binary class probabilities [P(0), P(1)] via logistic sigmoid."""
+        x_mat = self.named_steps["pre"].transform(df)
+        logits = x_mat @ self.named_steps["clf"].coef_[0] + self.named_steps["clf"].intercept_[0]
+        logits = np.clip(logits, -500.0, 500.0)
+        p1 = 1.0 / (1.0 + np.exp(-logits))
+        return np.column_stack([1.0 - p1, p1])
+
+
 @st.cache_resource
 def load_artifacts(
     model_path: Path = MODEL_PATH,
     metadata_path: Path = METADATA_PATH,
 ) -> tuple[object, dict]:
-    """Load persisted scikit-learn pipeline and metadata JSON."""
-    if not model_path.exists():
-        raise FileNotFoundError(f"File model tidak ditemukan: {model_path}")
+    """Load persisted scikit-learn pipeline with version-independent fallback."""
     if not metadata_path.exists():
         raise FileNotFoundError(f"File metadata tidak ditemukan: {metadata_path}")
-    model = joblib.load(model_path)
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    return model, metadata
+
+    if model_path.exists():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model = joblib.load(model_path)
+            probe = add_edu_features(pd.DataFrame([PRESET_PROFILES["Risiko Tinggi (Contoh Kasus Dropout)"]])[list(metadata["raw_features"])])
+            _ = model.predict_proba(probe)
+            return model, metadata
+        except Exception:  # noqa: BLE001
+            if "portable_weights" in metadata:
+                return PortableLogisticModel(metadata["portable_weights"]), metadata
+            raise
+
+    if "portable_weights" in metadata:
+        return PortableLogisticModel(metadata["portable_weights"]), metadata
+    raise FileNotFoundError(f"File model tidak ditemukan: {model_path}")
 
 
 def score_students(df: pd.DataFrame, model: object, metadata: dict) -> pd.DataFrame:
